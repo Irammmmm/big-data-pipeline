@@ -1,0 +1,117 @@
+# ── Variables comunes de Airflow ───────────────────────────────────────────────
+x-airflow-common: &airflow-common
+  build: .                          # usa el Dockerfile de esta carpeta
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__WEBSERVER__SECRET_KEY: 'clave_secreta_del_proyecto'
+    # Conexiones hacia Kafka y MongoDB dentro de Docker
+    KAFKA_BOOTSTRAP: kafka:9092
+    MONGO_URI: mongodb://mongodb:27017
+    MONGO_DB: books_pipeline
+  volumes:
+    - ./dags:/opt/airflow/dags          # aqui va pipeline.py
+    - airflow_logs:/opt/airflow/logs
+    - pipeline_data:/root/pipeline_data # datos intermedios JSON
+  depends_on:
+    postgres:
+      condition: service_healthy
+  networks:
+    - pipeline_net
+
+# ── Servicios ──────────────────────────────────────────────────────────────────
+services:
+
+  # ── Base de datos de Airflow ─────────────────────────────────────────────────
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      retries: 5
+    networks:
+      - pipeline_net
+
+  # ── Inicializar Airflow (corre una sola vez y termina) ───────────────────────
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate
+        airflow users create \
+          --username admin \
+          --password admin \
+          --firstname Admin \
+          --lastname User \
+          --role Admin \
+          --email admin@example.com
+    restart: "no"
+
+  # ── Webserver (UI en http://localhost:8080) ──────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - "8080:8080"
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ── Scheduler (ejecuta los DAGs) ─────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  # ── Kafka (modo KRaft, sin Zookeeper) ────────────────────────────────────────
+  kafka:
+    image: apache/kafka:3.7.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+    ports:
+      - "9092:9092"
+    networks:
+      - pipeline_net
+
+  # ── MongoDB ──────────────────────────────────────────────────────────────────
+  mongodb:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodb_data:/data/db
+    networks:
+      - pipeline_net
+
+# ── Volúmenes y red ────────────────────────────────────────────────────────────
+volumes:
+  postgres_data:
+  mongodb_data:
+  airflow_logs:
+  pipeline_data:
+
+networks:
+  pipeline_net:
+    driver: bridge
